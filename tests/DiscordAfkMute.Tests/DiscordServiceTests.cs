@@ -23,7 +23,8 @@ public sealed class DiscordServiceTests
             bool discordRunning = true,
             bool? discordElevated = false,
             bool appElevated = false,
-            bool? actualMuted = null)
+            bool? actualMuted = null,
+            DiscordVoicePresence? presence = null)
         {
             Locator.Setup(l => l.Find()).Returns(discordRunning
                 ? new DiscordProcessInfo
@@ -37,7 +38,21 @@ public sealed class DiscordServiceTests
             InputGuard.Setup(g => g.SuppressInjectedInput()).Returns(() => new NoopScope());
             Elevation.Setup(e => e.IsRunningAsAdministrator()).Returns(appElevated);
             SettingsProvider.Setup(s => s.Current).Returns(Settings);
-            MuteStateReader.Setup(r => r.TryReadMuted()).Returns(actualMuted);
+
+            DiscordVoiceUiSnapshot snapshot = presence switch
+            {
+                DiscordVoicePresence.NotInVoiceChannel => DiscordVoiceUiSnapshot.NotInVoice(),
+                DiscordVoicePresence.DiscordNotFound => DiscordVoiceUiSnapshot.DiscordNotFound(),
+                DiscordVoicePresence.Unknown => DiscordVoiceUiSnapshot.Unknown(),
+                DiscordVoicePresence.InVoiceChannel when actualMuted.HasValue =>
+                    DiscordVoiceUiSnapshot.InVoice(actualMuted.Value),
+                DiscordVoicePresence.InVoiceChannel => DiscordVoiceUiSnapshot.InVoice(false),
+                null when actualMuted.HasValue => DiscordVoiceUiSnapshot.InVoice(actualMuted.Value),
+                // Нет реального состояния — Unknown (как Discord в трее).
+                _ => DiscordVoiceUiSnapshot.Unknown(),
+            };
+
+            MuteStateReader.Setup(r => r.Probe()).Returns(snapshot);
         }
 
         public DiscordService Build() => new(
@@ -125,7 +140,6 @@ public sealed class DiscordServiceTests
         svc.SetMicrophoneMuted(true);
         svc.SetMicrophoneMuted(true);
 
-        // Повторный вызов не должен переключать микрофон обратно.
         f.VerifySentTimes(Times.Once());
     }
 
@@ -140,9 +154,6 @@ public sealed class DiscordServiceTests
         f.VerifySentTimes(Times.Never());
     }
 
-    /// <summary>
-    /// Основной сценарий: уход в AFK и возвращение должны дать ровно два переключения.
-    /// </summary>
     [Fact]
     public void SetMicrophoneMuted_MuteThenUnmute_SendsHotkeyTwice()
     {
@@ -162,7 +173,7 @@ public sealed class DiscordServiceTests
         var f = new Fixture();
         f.Settings.MuteHotkey = new MuteHotkey
         {
-            VirtualKey = 0x7C, // F13
+            VirtualKey = 0x7C,
             Ctrl = false,
             Shift = false,
             Alt = true,
@@ -175,10 +186,6 @@ public sealed class DiscordServiceTests
             Times.Once);
     }
 
-    /// <summary>
-    /// Собственный ввод обязан быть помечен, иначе он сбросит счётчик простоя
-    /// и приложение решит, что пользователь вернулся, сразу после отключения микрофона.
-    /// </summary>
     [Fact]
     public void SetMicrophoneMuted_WrapsHotkeyIntoInjectedInputGuard()
     {
@@ -225,6 +232,17 @@ public sealed class DiscordServiceTests
         Assert.False(svc.AssumedMicrophoneMuted);
     }
 
+    [Fact]
+    public void SetMicrophoneMuted_NotInVoiceChannel_DoesNotSendHotkey()
+    {
+        var f = new Fixture(presence: DiscordVoicePresence.NotInVoiceChannel);
+
+        var result = f.Build().SetMicrophoneMuted(true);
+
+        Assert.Equal(MuteOperationResult.Success, result);
+        f.VerifySentTimes(Times.Never());
+    }
+
     // ── Реальное состояние из UI ──────────────────────────────────────────────
 
     [Fact]
@@ -235,6 +253,17 @@ public sealed class DiscordServiceTests
 
         Assert.True(svc.TryGetActualMicrophoneMuted());
         Assert.True(svc.AssumedMicrophoneMuted);
+    }
+
+    [Fact]
+    public void ProbeVoiceUi_NotInVoice_ReportsPresence()
+    {
+        var f = new Fixture(presence: DiscordVoicePresence.NotInVoiceChannel);
+
+        DiscordVoiceUiSnapshot snap = f.Build().ProbeVoiceUi();
+
+        Assert.Equal(DiscordVoicePresence.NotInVoiceChannel, snap.Presence);
+        Assert.Null(snap.MicrophoneMuted);
     }
 
     [Fact]
@@ -272,9 +301,6 @@ public sealed class DiscordServiceTests
 
     // ── Ручные команды ────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Кнопки «Заглушить»/«Включить» не должны работать как одинаковые переключатели.
-    /// </summary>
     [Fact]
     public void ForceSetMicrophoneMuted_StateAlreadyMatches_DoesNotSendHotkey()
     {
@@ -307,11 +333,12 @@ public sealed class DiscordServiceTests
         Assert.Equal(MuteOperationResult.DiscordNotFound, result);
     }
 
-    // ── Цикл AFK целиком: отключение и автоматическое включение ──────────────
+    // ── Цикл AFK целиком ──────────────────────────────────────────────────────
 
     [Fact]
     public async Task AfkCycle_LeaveAndReturn_MutesThenUnmutes()
     {
+        // Unknown = Discord в трее: AFK идёт по предполагаемому состоянию без UI-кнопки.
         var f = new Fixture();
         f.Settings.AfkTimeoutMinutes = 1;
         f.Settings.AutoUnmuteOnReturn = true;
@@ -323,12 +350,10 @@ public sealed class DiscordServiceTests
 
         using var cts = new CancellationTokenSource();
 
-        // Пользователь отошёл.
         detector.Setup(d => d.GetIdleTime()).Returns(TimeSpan.FromMinutes(5));
         await monitor.CheckStateAsync(cts.Token);
         Assert.True(discord.AssumedMicrophoneMuted);
 
-        // Пользователь вернулся.
         detector.Setup(d => d.GetIdleTime()).Returns(TimeSpan.FromSeconds(1));
         await monitor.CheckStateAsync(cts.Token);
         Assert.False(discord.AssumedMicrophoneMuted);

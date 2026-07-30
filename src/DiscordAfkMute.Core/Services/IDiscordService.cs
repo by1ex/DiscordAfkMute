@@ -65,6 +65,11 @@ public interface IDiscordService
     bool AssumedMicrophoneMuted { get; }
 
     /// <summary>
+    /// Один проход UI Automation: голосовой канал и состояние микрофона.
+    /// </summary>
+    DiscordVoiceUiSnapshot ProbeVoiceUi();
+
+    /// <summary>
     /// Пытается прочитать реальное состояние микрофона из UI Discord.
     /// <c>null</c> — определить не удалось.
     /// </summary>

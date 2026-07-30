@@ -1,14 +1,18 @@
 namespace DiscordAfkMute.Core.Services;
 
 /// <summary>
-/// Читает реальное состояние микрофона из UI Discord (UI Automation).
+/// Читает реальное состояние микрофона и факт подключения к голосовому каналу из UI Discord.
 /// </summary>
 public interface IDiscordMuteStateReader
 {
     /// <summary>
-    /// Возвращает <c>true</c>, если микрофон отключён; <c>false</c>, если включён;
-    /// <c>null</c>, если определить не удалось (Discord в трее, нет голосового канала,
-    /// кнопка не найдена и т.п.).
+    /// Один проход UI Automation: есть ли Discord, голосовой канал и состояние микрофона.
     /// </summary>
-    bool? TryReadMuted();
+    DiscordVoiceUiSnapshot Probe();
+
+    /// <summary>
+    /// Возвращает <c>true</c>, если микрофон отключён; <c>false</c>, если включён;
+    /// <c>null</c>, если определить не удалось.
+    /// </summary>
+    bool? TryReadMuted() => Probe().MicrophoneMuted;
 }

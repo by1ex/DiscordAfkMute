@@ -9,6 +9,8 @@ namespace DiscordAfkMute.Core.Services;
 /// </summary>
 public sealed class DiscordService : IDiscordService
 {
+    private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromMilliseconds(750);
+
     private readonly IDiscordProcessLocator _processLocator;
     private readonly IHotkeySender _hotkeySender;
     private readonly IInjectedInputGuard _inputGuard;
@@ -19,6 +21,8 @@ public sealed class DiscordService : IDiscordService
 
     private readonly object _sync = new();
     private bool _assumedMuted;
+    private DiscordVoiceUiSnapshot? _cachedProbe;
+    private DateTime _cachedProbeAtUtc;
 
     public bool AssumedMicrophoneMuted
     {
@@ -43,17 +47,32 @@ public sealed class DiscordService : IDiscordService
         _logService = logService ?? throw new ArgumentNullException(nameof(logService));
     }
 
-    public bool? TryGetActualMicrophoneMuted()
+    public DiscordVoiceUiSnapshot ProbeVoiceUi()
     {
-        bool? actual = _muteStateReader.TryReadMuted();
-        if (actual.HasValue)
+        lock (_sync)
         {
-            lock (_sync)
-                _assumedMuted = actual.Value;
+            if (_cachedProbe is not null
+                && DateTime.UtcNow - _cachedProbeAtUtc < ProbeCacheTtl)
+            {
+                return _cachedProbe;
+            }
         }
 
-        return actual;
+        DiscordVoiceUiSnapshot snapshot = _muteStateReader.Probe();
+
+        lock (_sync)
+        {
+            _cachedProbe = snapshot;
+            _cachedProbeAtUtc = DateTime.UtcNow;
+
+            if (snapshot.MicrophoneMuted.HasValue)
+                _assumedMuted = snapshot.MicrophoneMuted.Value;
+        }
+
+        return snapshot;
     }
+
+    public bool? TryGetActualMicrophoneMuted() => ProbeVoiceUi().MicrophoneMuted;
 
     public DiscordCheckResult CheckAccess()
     {
@@ -87,8 +106,13 @@ public sealed class DiscordService : IDiscordService
         if (IsBlockedByElevation(discord))
             return MuteOperationResult.AccessDenied;
 
-        // UI Automation может быть медленной — не держим lock на время чтения.
-        bool? actual = _muteStateReader.TryReadMuted();
+        DiscordVoiceUiSnapshot snapshot = ProbeVoiceUi();
+
+        // Вне голосового канала переключать нечего.
+        if (snapshot.Presence == DiscordVoicePresence.NotInVoiceChannel)
+            return MuteOperationResult.Success;
+
+        bool? actual = snapshot.MicrophoneMuted;
 
         lock (_sync)
         {
@@ -116,15 +140,15 @@ public sealed class DiscordService : IDiscordService
         }
 
         lock (_sync)
+        {
             _assumedMuted = muted;
+            // Сбрасываем кэш: после hotkey состояние могло измениться.
+            _cachedProbe = null;
+        }
 
         return MuteOperationResult.Success;
     }
 
-    /// <summary>
-    /// Более высокие права Discord означают, что ввод до него не дойдёт:
-    /// Windows запрещает передачу синтетического ввода «снизу вверх».
-    /// </summary>
     private bool IsBlockedByElevation(DiscordProcessInfo discord) =>
         discord.IsElevated == true && !_elevationService.IsRunningAsAdministrator();
 }

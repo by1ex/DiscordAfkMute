@@ -8,11 +8,8 @@ using DiscordAfkMute.Core.Services;
 namespace DiscordAfkMute.Services;
 
 /// <summary>
-/// Читает состояние кнопки микрофона Discord через UI Automation (TogglePattern).
-///
-/// Поиск идёт по всем окнам процессов Discord*/PTB/Canary — без привязки к монитору
-/// и без требования, чтобы окно было на переднем плане. Работает и когда Discord
-/// свёрнут на панель задач. Если Discord полностью в трее и окна нет — вернёт <c>null</c>.
+/// Читает состояние кнопки микрофона Discord через UI Automation (TogglePattern)
+/// и по её наличию определяет подключение к голосовому каналу.
 /// </summary>
 public sealed class DiscordMuteStateReader : IDiscordMuteStateReader
 {
@@ -40,11 +37,11 @@ public sealed class DiscordMuteStateReader : IDiscordMuteStateReader
         "Mute Microphone",
     ];
 
-    public bool? TryReadMuted()
+    public DiscordVoiceUiSnapshot Probe()
     {
         HashSet<int> discordPids = CollectDiscordProcessIds();
         if (discordPids.Count == 0)
-            return null;
+            return DiscordVoiceUiSnapshot.DiscordNotFound();
 
         try
         {
@@ -53,6 +50,8 @@ public sealed class DiscordMuteStateReader : IDiscordMuteStateReader
 
             AutomationElement desktop = automation.GetDesktop();
             AutomationElement[] windows = desktop.FindAllChildren(cf => cf.ByControlType(ControlType.Window));
+
+            bool sawDiscordWindow = false;
 
             foreach (AutomationElement window in windows)
             {
@@ -69,21 +68,26 @@ public sealed class DiscordMuteStateReader : IDiscordMuteStateReader
                 if (!discordPids.Contains(pid))
                     continue;
 
-                bool? muted = TryReadFromWindow(window);
+                sawDiscordWindow = true;
+
+                bool? muted = TryReadMuteFromWindow(window);
                 if (muted.HasValue)
-                    return muted;
+                    return DiscordVoiceUiSnapshot.InVoice(muted.Value);
             }
+
+            // Окно есть, кнопки микрофона нет → не в голосовом канале.
+            // Окон нет (только трей) → неизвестно.
+            return sawDiscordWindow
+                ? DiscordVoiceUiSnapshot.NotInVoice()
+                : DiscordVoiceUiSnapshot.Unknown();
         }
         catch
         {
-            // Дерево доступности Discord нестабильно (Electron) — считаем, что прочитать не удалось.
-            return null;
+            return DiscordVoiceUiSnapshot.Unknown();
         }
-
-        return null;
     }
 
-    private static bool? TryReadFromWindow(AutomationElement window)
+    private static bool? TryReadMuteFromWindow(AutomationElement window)
     {
         var cf = window.ConditionFactory;
 
@@ -103,8 +107,6 @@ public sealed class DiscordMuteStateReader : IDiscordMuteStateReader
             if (button is null)
                 continue;
 
-            // «Заглушить звук» / Deafen тоже Button — отсекаем по точному имени выше.
-            // Дополнительно требуем TogglePattern (у микрофона AriaRole=switch).
             bool? muted = ReadToggleMuted(button);
             if (muted.HasValue)
                 return muted;
@@ -122,7 +124,6 @@ public sealed class DiscordMuteStateReader : IDiscordMuteStateReader
 
             ToggleState state = button.Patterns.Toggle.Pattern.ToggleState;
 
-            // On = микрофон отключён (pressed=true / checked=true в AriaProperties).
             return state switch
             {
                 ToggleState.On => true,

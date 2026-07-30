@@ -431,8 +431,15 @@ public sealed class MainForm : Form
     /// </summary>
     private void SendManualCommand(bool muted)
     {
-        bool? before = _discordService.TryGetActualMicrophoneMuted();
-        bool already = (before ?? _discordService.AssumedMicrophoneMuted) == muted;
+        DiscordVoiceUiSnapshot voice = _discordService.ProbeVoiceUi();
+        if (voice.Presence == DiscordVoicePresence.NotInVoiceChannel)
+        {
+            UpdateMicStateLabel();
+            SetStatus("Нет голосового канала — переключать микрофон нечего.");
+            return;
+        }
+
+        bool already = (voice.MicrophoneMuted ?? _discordService.AssumedMicrophoneMuted) == muted;
 
         var result = _discordService.SetMicrophoneMuted(muted);
         UpdateMicStateLabel();
@@ -581,12 +588,12 @@ public sealed class MainForm : Form
 
     private async Task RefreshMicStateAsync()
     {
-        bool? actual;
+        DiscordVoiceUiSnapshot snapshot;
         bool assumed;
 
         try
         {
-            actual = await Task.Run(() => _discordService.TryGetActualMicrophoneMuted())
+            snapshot = await Task.Run(() => _discordService.ProbeVoiceUi())
                 .ConfigureAwait(true);
             assumed = _discordService.AssumedMicrophoneMuted;
         }
@@ -598,6 +605,28 @@ public sealed class MainForm : Form
         if (IsDisposed)
             return;
 
+        // Вне голоса опрашиваем реже — только ждём подключения к каналу.
+        _micRefreshTimer.Interval = snapshot.Presence is DiscordVoicePresence.NotInVoiceChannel
+                                                       or DiscordVoicePresence.DiscordNotFound
+            ? 5000
+            : 2000;
+
+        switch (snapshot.Presence)
+        {
+            case DiscordVoicePresence.NotInVoiceChannel:
+                _lblMicCaption.Text = "Микрофон:";
+                _lblMicStateValue.Text = "Нет голосового канала";
+                _lblMicStateValue.ForeColor = Color.DimGray;
+                return;
+
+            case DiscordVoicePresence.DiscordNotFound:
+                _lblMicCaption.Text = "Микрофон:";
+                _lblMicStateValue.Text = "Discord не найден";
+                _lblMicStateValue.ForeColor = Color.DimGray;
+                return;
+        }
+
+        bool? actual = snapshot.MicrophoneMuted;
         bool muted = actual ?? assumed;
 
         _lblMicCaption.Text = actual.HasValue

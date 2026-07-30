@@ -17,6 +17,7 @@ public sealed class AfkMonitorServiceTests
 
         var detector = new Mock<IAfkDetector>();
         var discord = new Mock<IDiscordService>();
+        discord.Setup(d => d.ProbeVoiceUi()).Returns(DiscordVoiceUiSnapshot.InVoice(false));
         var sp = new Mock<ISettingsProvider>();
         sp.Setup(x => x.Current).Returns(settings);
 
@@ -46,6 +47,7 @@ public sealed class AfkMonitorServiceTests
         var detector = new Mock<IAfkDetector>();
         detector.Setup(d => d.GetIdleTime()).Callback(() => callCount++).Returns(TimeSpan.Zero);
         var discord = new Mock<IDiscordService>();
+        discord.Setup(d => d.ProbeVoiceUi()).Returns(DiscordVoiceUiSnapshot.InVoice(false));
         var log = new Mock<ILogService>();
 
         var svc = new AfkMonitorService(detector.Object, discord.Object, sp.Object, log.Object);
@@ -88,6 +90,7 @@ public sealed class AfkMonitorServiceTests
         sp.Setup(x => x.Current).Returns(settings);
 
         var discord = new Mock<IDiscordService>();
+        discord.Setup(d => d.ProbeVoiceUi()).Returns(DiscordVoiceUiSnapshot.InVoice(false));
         var log = new Mock<ILogService>();
 
         var svc = new AfkMonitorService(detector.Object, discord.Object, sp.Object, log.Object);
@@ -118,6 +121,53 @@ public sealed class AfkMonitorServiceTests
         await svc.CheckStateAsync(cts.Token);
 
         discord.Verify(d => d.SetMicrophoneMuted(true), Times.Once);
+    }
+
+    // ── Без голосового канала AFK не проверяется ─────────────────────────────
+
+    [Fact]
+    public async Task CheckStateAsync_NotInVoiceChannel_DoesNotCheckAfkOrMute()
+    {
+        var (svc, detector, discord, _) = BuildService(
+            new AppSettings { AfkTimeoutMinutes = 1, AfkPollingIntervalSeconds = 1 });
+
+        discord.Setup(d => d.ProbeVoiceUi()).Returns(DiscordVoiceUiSnapshot.NotInVoice());
+        detector.Setup(d => d.GetIdleTime()).Returns(TimeSpan.FromMinutes(10));
+
+        using var cts = new CancellationTokenSource();
+        await svc.CheckStateAsync(cts.Token);
+
+        detector.Verify(d => d.GetIdleTime(), Times.Never);
+        discord.Verify(d => d.SetMicrophoneMuted(It.IsAny<bool>()), Times.Never);
+        Assert.False(svc.IsInVoiceChannel);
+    }
+
+    [Fact]
+    public async Task CheckStateAsync_LeavesVoice_ResetsAfkWithoutUnmute()
+    {
+        var settings = new AppSettings
+        {
+            AfkTimeoutMinutes = 1,
+            AfkPollingIntervalSeconds = 1,
+            AutoUnmuteOnReturn = true,
+        };
+        var (svc, detector, discord, _) = BuildService(settings);
+
+        discord.Setup(d => d.SetMicrophoneMuted(It.IsAny<bool>()))
+               .Returns(MuteOperationResult.Success);
+
+        detector.Setup(d => d.GetIdleTime()).Returns(TimeSpan.FromMinutes(5));
+        using var cts = new CancellationTokenSource();
+        await svc.CheckStateAsync(cts.Token);
+        discord.Verify(d => d.SetMicrophoneMuted(true), Times.Once);
+
+        discord.Setup(d => d.ProbeVoiceUi()).Returns(DiscordVoiceUiSnapshot.NotInVoice());
+        await svc.CheckStateAsync(cts.Token);
+
+        // Выход из голоса не должен слать unmute — микрофон в канале уже неактуален.
+        discord.Verify(d => d.SetMicrophoneMuted(false), Times.Never);
+        Assert.False(svc.IsAfk);
+        Assert.False(svc.IsInVoiceChannel);
     }
 
     // ── Повторное отключение не происходит, пока пользователь остаётся AFK ───
@@ -182,6 +232,7 @@ public sealed class AfkMonitorServiceTests
         using var cts = new CancellationTokenSource();
         await svc.CheckStateAsync(cts.Token);
 
+        discord.Verify(d => d.ProbeVoiceUi(), Times.Never);
         discord.Verify(d => d.SetMicrophoneMuted(It.IsAny<bool>()), Times.Never);
     }
 }
