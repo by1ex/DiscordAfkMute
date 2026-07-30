@@ -1,7 +1,8 @@
 namespace DiscordAfkMute.Tests;
 
 /// <summary>
-/// Тесты класса <see cref="DiscordService"/>: переключение микрофона горячей клавишей.
+/// Тесты класса <see cref="DiscordService"/>: переключение микрофона горячей клавишей
+/// с учётом реального состояния из UI Discord.
 /// </summary>
 public sealed class DiscordServiceTests
 {
@@ -12,6 +13,7 @@ public sealed class DiscordServiceTests
         public Mock<IDiscordProcessLocator> Locator { get; } = new();
         public Mock<IHotkeySender> HotkeySender { get; } = new();
         public Mock<IInjectedInputGuard> InputGuard { get; } = new();
+        public Mock<IDiscordMuteStateReader> MuteStateReader { get; } = new();
         public Mock<IElevationService> Elevation { get; } = new();
         public Mock<ISettingsProvider> SettingsProvider { get; } = new();
         public Mock<ILogService> Log { get; } = new();
@@ -20,7 +22,8 @@ public sealed class DiscordServiceTests
         public Fixture(
             bool discordRunning = true,
             bool? discordElevated = false,
-            bool appElevated = false)
+            bool appElevated = false,
+            bool? actualMuted = null)
         {
             Locator.Setup(l => l.Find()).Returns(discordRunning
                 ? new DiscordProcessInfo
@@ -34,12 +37,14 @@ public sealed class DiscordServiceTests
             InputGuard.Setup(g => g.SuppressInjectedInput()).Returns(() => new NoopScope());
             Elevation.Setup(e => e.IsRunningAsAdministrator()).Returns(appElevated);
             SettingsProvider.Setup(s => s.Current).Returns(Settings);
+            MuteStateReader.Setup(r => r.TryReadMuted()).Returns(actualMuted);
         }
 
         public DiscordService Build() => new(
             Locator.Object,
             HotkeySender.Object,
             InputGuard.Object,
+            MuteStateReader.Object,
             Elevation.Object,
             SettingsProvider.Object,
             Log.Object);
@@ -220,14 +225,58 @@ public sealed class DiscordServiceTests
         Assert.False(svc.AssumedMicrophoneMuted);
     }
 
+    // ── Реальное состояние из UI ──────────────────────────────────────────────
+
+    [Fact]
+    public void TryGetActualMicrophoneMuted_UpdatesAssumedOnSameInstance()
+    {
+        var f = new Fixture(actualMuted: true);
+        var svc = f.Build();
+
+        Assert.True(svc.TryGetActualMicrophoneMuted());
+        Assert.True(svc.AssumedMicrophoneMuted);
+    }
+
+    [Fact]
+    public void SetMicrophoneMuted_ActualAlreadyMuted_DoesNotSendHotkey()
+    {
+        var f = new Fixture(actualMuted: true);
+
+        var result = f.Build().SetMicrophoneMuted(true);
+
+        Assert.Equal(MuteOperationResult.Success, result);
+        f.VerifySentTimes(Times.Never());
+    }
+
+    [Fact]
+    public void SetMicrophoneMuted_ActualUnmuted_MuteSendsHotkey()
+    {
+        var f = new Fixture(actualMuted: false);
+
+        var result = f.Build().SetMicrophoneMuted(true);
+
+        Assert.Equal(MuteOperationResult.Success, result);
+        f.VerifySentTimes(Times.Once());
+    }
+
+    [Fact]
+    public void SetMicrophoneMuted_ActualMuted_UnmuteSendsHotkey()
+    {
+        var f = new Fixture(actualMuted: true);
+
+        var result = f.Build().SetMicrophoneMuted(false);
+
+        Assert.Equal(MuteOperationResult.Success, result);
+        f.VerifySentTimes(Times.Once());
+    }
+
     // ── Ручные команды ────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Кнопки в интерфейсе должны срабатывать всегда, иначе они выглядят неработающими,
-    /// когда представление приложения о состоянии микрофона разошлось с Discord.
+    /// Кнопки «Заглушить»/«Включить» не должны работать как одинаковые переключатели.
     /// </summary>
     [Fact]
-    public void ForceSetMicrophoneMuted_StateAlreadyMatches_StillSendsHotkey()
+    public void ForceSetMicrophoneMuted_StateAlreadyMatches_DoesNotSendHotkey()
     {
         var f = new Fixture();
         var svc = f.Build();
@@ -235,7 +284,17 @@ public sealed class DiscordServiceTests
         svc.ForceSetMicrophoneMuted(false);
         svc.ForceSetMicrophoneMuted(false);
 
-        f.VerifySentTimes(Times.Exactly(2));
+        f.VerifySentTimes(Times.Never());
+    }
+
+    [Fact]
+    public void ForceSetMicrophoneMuted_ActualAlreadyMatches_DoesNotSendHotkey()
+    {
+        var f = new Fixture(actualMuted: true);
+
+        f.Build().ForceSetMicrophoneMuted(true);
+
+        f.VerifySentTimes(Times.Never());
     }
 
     [Fact]

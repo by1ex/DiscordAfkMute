@@ -32,6 +32,7 @@ internal static class Program
             new DiscordProcessLocator(),
             new HotkeySender(),
             afkDetector,
+            new DiscordMuteStateReader(),
             elevationService,
             settingsProvider,
             logService);

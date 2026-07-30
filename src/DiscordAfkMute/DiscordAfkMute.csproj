@@ -26,10 +26,10 @@
     <ProjectReference Include="..\DiscordAfkMute.Core\DiscordAfkMute.Core.csproj" />
   </ItemGroup>
 
-  <!--
-    Внешние зависимости не нужны:
-    микрофон переключается горячей клавишей через WinAPI SendInput,
-    а планировщик задач вызывается через позднее COM-связывание (IDispatch/dynamic).
-  -->
+  <ItemGroup>
+    <!-- Чтение реального состояния кнопки микрофона в UI Discord. -->
+    <PackageReference Include="FlaUI.Core" Version="4.0.0" />
+    <PackageReference Include="FlaUI.UIA3" Version="4.0.0" />
+  </ItemGroup>
 
 </Project>

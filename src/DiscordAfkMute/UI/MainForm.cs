@@ -40,8 +40,10 @@ public sealed class MainForm : Form
     private readonly Button _btnUnmute;
     private readonly Label _lblAppRightsValue;
     private readonly Label _lblDiscordAccessValue;
+    private readonly Label _lblMicCaption;
     private readonly Label _lblMicStateValue;
     private readonly Label _lblStatus;
+    private readonly System.Windows.Forms.Timer _micRefreshTimer;
 
     /// <summary>Сочетание клавиш, выбранное в интерфейсе, но ещё не сохранённое.</summary>
     private MuteHotkey _pendingHotkey = new();
@@ -232,8 +234,9 @@ public sealed class MainForm : Form
         panel.Controls.Add(_lblDiscordAccessValue, 1, row);
         row++;
 
-        // Статус: микрофон по данным приложения
-        panel.Controls.Add(MakeLabel("Микрофон (по данным приложения):"), 0, row);
+        // Статус: микрофон (подпись меняется: реальное / по данным приложения)
+        _lblMicCaption = MakeLabel("Микрофон:");
+        panel.Controls.Add(_lblMicCaption, 0, row);
         _lblMicStateValue = MakeLabel("—");
         panel.Controls.Add(_lblMicStateValue, 1, row);
         row++;
@@ -267,6 +270,9 @@ public sealed class MainForm : Form
         FormClosing += OnFormClosing;
         Resize += OnResize;
 
+        _micRefreshTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        _micRefreshTimer.Tick += (_, _) => UpdateMicStateLabel();
+
         // ── начальная минимизация ─────────────────────────────────────────────
         if (startMinimized)
         {
@@ -283,6 +289,7 @@ public sealed class MainForm : Form
         UpdateAppRightsLabel();
         UpdateDiscordLabel(null);
         UpdateMicStateLabel();
+        _micRefreshTimer.Start();
         StartMonitor();
     }
 
@@ -296,6 +303,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        _micRefreshTimer.Stop();
         StopMonitor();
         _trayIcon.Visible = false;
     }
@@ -418,22 +426,33 @@ public sealed class MainForm : Form
     private void ManualUnmute() => SendManualCommand(muted: false);
 
     /// <summary>
-    /// Ручные команды отправляют сочетание всегда, поэтому кнопки дают видимый результат
-    /// даже если приложение свёрнуто или его представление о состоянии микрофона разошлось с Discord.
+    /// Кнопки задают целевое состояние, а не переключают «вслепую».
+    /// Если реальное/предполагаемое состояние уже совпадает — горячая клавиша не отправляется.
     /// </summary>
     private void SendManualCommand(bool muted)
     {
-        var result = _discordService.ForceSetMicrophoneMuted(muted);
+        bool? before = _discordService.TryGetActualMicrophoneMuted();
+        bool already = (before ?? _discordService.AssumedMicrophoneMuted) == muted;
+
+        var result = _discordService.SetMicrophoneMuted(muted);
         UpdateMicStateLabel();
+
+        if (result == MuteOperationResult.Success && already)
+        {
+            SetStatus(muted
+                ? "Микрофон уже отключён."
+                : "Микрофон уже включён.");
+            return;
+        }
 
         SetStatus(result switch
         {
-            MuteOperationResult.Success when muted => "Отправлено переключение: микрофон отключён.",
-            MuteOperationResult.Success => "Отправлено переключение: микрофон включён.",
+            MuteOperationResult.Success when muted => "Микрофон отключён.",
+            MuteOperationResult.Success => "Микрофон включён.",
             MuteOperationResult.DiscordNotFound => "Discord не найден — процесс не запущен.",
             MuteOperationResult.AccessDenied =>
                 "Discord запущен с правами администратора — нажатия клавиш до него не доходят.",
-            _ => "Не удалось отправить сочетание клавиш.",
+            _ => "Не удалось переключить микрофон.",
         });
     }
 
@@ -556,7 +575,35 @@ public sealed class MainForm : Form
     {
         if (InvokeRequired) { BeginInvoke(UpdateMicStateLabel); return; }
 
-        bool muted = _discordService.AssumedMicrophoneMuted;
+        // UI Automation не должна блокировать поток UI.
+        _ = RefreshMicStateAsync();
+    }
+
+    private async Task RefreshMicStateAsync()
+    {
+        bool? actual;
+        bool assumed;
+
+        try
+        {
+            actual = await Task.Run(() => _discordService.TryGetActualMicrophoneMuted())
+                .ConfigureAwait(true);
+            assumed = _discordService.AssumedMicrophoneMuted;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (IsDisposed)
+            return;
+
+        bool muted = actual ?? assumed;
+
+        _lblMicCaption.Text = actual.HasValue
+            ? "Микрофон:"
+            : "Микрофон (по данным приложения):";
+
         _lblMicStateValue.Text = muted ? "Отключён" : "Включён";
         _lblMicStateValue.ForeColor = muted ? Color.DarkRed : Color.DarkGreen;
     }
@@ -586,6 +633,7 @@ public sealed class MainForm : Form
 
     private void ExitApplication()
     {
+        _micRefreshTimer.Stop();
         StopMonitor();
         _trayIcon.Visible = false;
         Application.Exit();
@@ -612,6 +660,7 @@ public sealed class MainForm : Form
     {
         if (disposing)
         {
+            _micRefreshTimer.Dispose();
             _monitorCts.Dispose();
             _trayIcon.Dispose();
             _trayMenu.Dispose();
